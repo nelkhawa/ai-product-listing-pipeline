@@ -1,0 +1,24 @@
+# Secrets — never commit
+config.py
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Drop working files / generated outputs
+*/images/
+*/items/
+_segments.json
+_enrich_notes.json
+_assign_notes.json
+_*.html
+*_leftover_photos/
+* - PRICED.csv
+* - FINAL.csv
+* - DEPOP*.csv
+
+# OS
+.DS_Store
