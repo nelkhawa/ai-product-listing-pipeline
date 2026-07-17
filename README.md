@@ -1,6 +1,6 @@
 # AI Product Listing Pipeline
 
-**An AI automation that turns a rack of clothes and a phone full of photos into import-ready e-commerce product listings — for a real Shopify vintage store running biweekly drops.**
+**An AI automation that turns raw measurement notes and ~600 unlabeled shoot photos into import-ready e-commerce product listings — built for and running in production at [Transcend Vintage](https://transcendvintage.com), a Shopify vintage store with biweekly drops.**
 
 Two LLM stages and a computer-vision stage take raw measurement notes + a folder of shoot
 photos and produce finished, priced, photographed, SEO-optimized listings — with a
@@ -26,6 +26,9 @@ items and uploading them one listing at a time in Shopify (~2 hrs).
 
 The human writes nothing and matches nothing — the AI does the labor; the human **reviews and
 approves** at two checkpoints.
+
+The bigger win is **capacity**: listing volume no longer limits how often the store can drop.
+The same person can run more drops, without hiring.
 
 ---
 
