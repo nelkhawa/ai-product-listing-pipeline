@@ -57,8 +57,10 @@ flowchart LR
 - **Stage 2 — Segment (Vision).** Splits a flat, shoot-order photo folder into one group per item,
   using two signals — Claude vision boundaries **and** EXIF capture-time gaps — then re-splits any
   oversized groups. *(`segment_photos.py`, `refine_segments.py`)*
-- **Stage 3 — Assign + upload (Vision + API).** Matches each photo group to the right listing
-  (greedy, collision-free, with a confidence-gated fallback for leftovers), orders hero-shot-first /
+- **Stage 3 — Assign + upload (Vision + API).** Matches each photo group to the right listing by
+  solving the whole board as a **global 1:1 assignment** (photo groups ↔ listings are ~equal in
+  number), so no listing gets stranded just because two groups liked it — plus a recovery pass that
+  re-solves leftover groups against only the still-empty listings. Orders hero-shot-first /
   flat-lays-last, uploads to the Shopify CDN, and writes the final import CSV. *(`assign_listings.py`)*
 
 ### Human-in-the-loop by design
@@ -78,7 +80,10 @@ The heavy, repetitive labor is automated; judgment stays human.
 
 - **Two-pass matching** (group photos first, *then* assign to listings) so a single bad guess can’t
   cascade and strand half a drop.
-- **Confidence-gated fallback** re-matches leftover photo groups against only the still-empty listings.
+- **Global optimal assignment** (Hungarian solve over a group×listing score matrix) instead of greedy
+  first-come matching — every group lands where it makes the *whole* set fit best, and uncertain
+  placements are flagged for a quick human eyeball rather than dumped back as manual work.
+- **Recovery pass** re-solves the leftover photo groups against only the still-empty listings.
 - **Auto-review artifacts:** every run writes visual HTML review cards + a JSON notes file, and copies
   any unused photos to a browsable folder.
 - **Safe modes:** `--no-upload` (do everything without touching the store) and `--no-ai` (offline).

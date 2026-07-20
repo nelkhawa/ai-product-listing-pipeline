@@ -34,9 +34,13 @@ import shopify
 logging.basicConfig(level=logging.INFO, format='%(asctime)s  %(levelname)-7s  %(message)s', datefmt='%H:%M:%S')
 log = logging.getLogger('assign')
 
-MIN_CONFIDENCE   = 0.40
-MAX_MATCH_IMAGES = 4      # photos per group sent when matching a group
-POOL_CAP         = 24     # loose photos shown per fallback call
+# Matching now solves the whole board at once (see optimal_assignment). We don't
+# drop unsure items anymore — we PLACE them on the best-available listing and flag
+# them for a quick eyeball, which is far less manual work than an empty listing.
+VERIFY_CONF       = 0.70   # placed matches below this (or on an alternate) get a yellow "verify" flag
+RECOVER_BAR       = 0.15   # pass-B floor: any whisper of signal recovers an empty listing; ~0 = never shot
+MAX_MATCH_IMAGES  = 6      # photos per group sent when matching — enough to catch a brand tag / detail shot
+POOL_CAP          = 24     # loose photos shown per fallback call
 PLACEHOLDER_URL  = 'https://placehold.co/800x800/eeeeee/999999?text=NO+PHOTO'
 SHOT_ORDER = {'mannequin': 0, 'detail': 1, 'other': 2, '': 2, 'flatlay': 3}
 
@@ -83,17 +87,23 @@ def ordered_group_paths(out_dir: Path, seg: dict) -> list:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 MATCH_SYSTEM = """You match a set of photos of ONE vintage clothing item to the correct
-product listing from a numbered candidate list.
+product listing from a numbered candidate list. Each listing shows its brand as [Brand: ...].
 
-You are given several photos that all show the SAME single item, plus a numbered list of
-candidate listings (title + short description). Pick the listing that describes the item in
-the photos — match on garment type, colour, and distinctive features.
+PRIMARY SIGNAL — BRAND. Most garments show their brand on a tag, label, or print somewhere in the
+photos. FIRST read the brand from the photos (check tag / label / close-up shots) and match it to a
+listing with the SAME brand. If you can read the garment's brand, the correct listing MUST share it —
+a same-type, same-colour item of a DIFFERENT brand is the WRONG listing.
+
+SECONDARY SIGNALS — use these only when the brand is unreadable in the photos OR the listing's brand is
+"Unidentified": garment type, colour, print, and distinctive features.
 
 Return ONLY JSON, no prose, no fences:
-{"best": <listing number>, "confidence": <0.0-1.0>, "alternates": [<other plausible numbers>], "reason": "<short>"}
+{"best": <listing number>, "confidence": <0.0-1.0>, "alternates": [<other plausible numbers>], "brand_seen": "<brand read from photos, or unknown>", "reason": "<short>"}
 
-confidence = how sure you are (1.0 = certain, 0.5 = plausible, <0.3 = guess).
-List up to 3 alternates in case your best pick is already taken by another item."""
+confidence: 1.0 = brand + details clearly match · 0.5 = plausible on secondary signals only · <0.4 = unsure.
+DO NOT GUESS. If you are not confident, return LOW confidence (<0.4). An unsure item is deliberately left
+UNMATCHED for the seller to place by hand — that is the correct outcome and far better than assigning it
+to the wrong product. Only list alternates that are genuinely plausible."""
 
 POOL_SYSTEM = """You are given ONE product listing and a pool of loose photos that the automatic
 grouping could not confidently place. Return the filenames of the photos that show THIS EXACT
@@ -108,8 +118,10 @@ def build_candidate_text(products: list, indices=None) -> str:
     for i in (indices if indices is not None else range(len(products))):
         p = products[i]
         title = (p.get('Title') or '').strip()
-        body = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', p.get('Body (HTML)') or '')).strip()[:120]
-        lines.append(f"{i}: {title} — {body}")
+        plain = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', p.get('Body (HTML)') or '')).strip()
+        bm = re.search(r'Brand:\s*(.+?)(?:,| Condition:| Material:|$)', plain, re.IGNORECASE)
+        brand = (bm.group(1).strip() if bm else 'Unidentified') or 'Unidentified'
+        lines.append(f"{i}: [Brand: {brand}] {title} — {plain[:110]}")
     return "\n".join(lines)
 
 
@@ -153,22 +165,58 @@ def match_pool_to_listing(client, product: dict, pool_paths: list) -> list:
     return [str(x) for x in (d.get('filenames') or [])]
 
 
-def resolve_assignments(scored: list, n_products: int) -> dict:
-    """Greedy, collision-free: each listing gets at most one group. Returns {product_idx: group_idx}."""
-    order = sorted(range(len(scored)), key=lambda g: scored[g]['confidence'], reverse=True)
-    taken = {}
-    for g in order:
-        s = scored[g]
-        if s['confidence'] < MIN_CONFIDENCE:
-            continue
-        for cand in [s['best']] + s['alternates']:
-            if cand is None:
+def solve_board(scored_by_group: dict, group_ids: list, product_ids: list,
+                min_score: float = 0.0) -> dict:
+    """Optimal 1:1 assignment over a groups × listings sub-board.
+
+    Instead of each group greedily grabbing its favourite listing and dropping
+    anything it's unsure about, we build a score matrix from each group's best
+    guess + alternates, then find the globally-best set of pairings so every
+    group lands on the listing that makes the WHOLE set fit best. This stops
+    confident items getting stranded because two groups liked the same listing,
+    and lets low-brand items still get placed (on whatever listing is genuinely
+    left for them) instead of being exiled to the leftover folder.
+
+    Returns {product_idx: (group_idx, confidence, is_best)}.
+      is_best = the group landed on its own top pick (high trust);
+      not is_best OR low confidence  → flagged "verify" in the review, but STILL placed.
+    """
+    import numpy as np
+    from scipy.optimize import linear_sum_assignment
+
+    if not group_ids or not product_ids:
+        return {}
+    pcol = {p: j for j, p in enumerate(product_ids)}
+    S = np.zeros((len(group_ids), len(product_ids)), dtype=float)
+    best_of = {}
+    for gi, g in enumerate(group_ids):
+        s = scored_by_group[g]
+        conf = float(s.get('confidence') or 0.0)
+        best = s.get('best')
+        if isinstance(best, int) and best in pcol:
+            best_of[g] = best
+            S[gi, pcol[best]] = max(S[gi, pcol[best]], conf)
+        # alternates keep a decaying score so a group whose top pick is taken
+        # slides onto its 2nd/3rd choice rather than falling off the board.
+        for rank, a in enumerate(s.get('alternates') or []):
+            try:
+                a = int(a)
+            except (TypeError, ValueError):
                 continue
-            cand = int(cand)
-            if 0 <= cand < n_products and cand not in taken:
-                taken[cand] = g
-                break
-    return taken
+            if a in pcol:
+                S[gi, pcol[a]] = max(S[gi, pcol[a]], conf * (0.6 ** (rank + 1)))
+
+    # maximise total score → minimise -S (handles the rectangular case directly)
+    rows, cols = linear_sum_assignment(-S)
+    out = {}
+    for gi, pj in zip(rows.tolist(), cols.tolist()):
+        if S[gi, pj] <= min_score:
+            # no plausible listing left for this group → leave it in the folder
+            continue
+        g, p = group_ids[gi], product_ids[pj]
+        conf = float(scored_by_group[g].get('confidence') or 0.0)
+        out[p] = (g, conf, best_of.get(g) == p)
+    return out
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -212,42 +260,48 @@ def main():
             log.info(f"  group {seg['item']:02d} → [{r['best']}] {bt!r}  conf={r['confidence']:.2f}")
             scored.append(r)
 
-    assignment = resolve_assignments(scored, len(products))   # product_idx -> group_idx
-    log.info(f"✅  {len(assignment)}/{len(products)} listings matched to a confident group")
+    scored_by_group = {gi: r for gi, r in enumerate(scored)}
+    all_products = list(range(len(products)))
+
+    # Pass A — solve the whole board at once from round-1 proposals.
+    assignment = solve_board(scored_by_group, list(range(len(segments))), all_products)
+    log.info(f"✅  pass A: {len(assignment)}/{len(products)} matched (global 1:1 solve)")
+
+    # Pass B — recovery. Some listings were never proposed by any group in round 1,
+    # so they got no score and stayed empty. Re-match the still-homeless groups against
+    # ONLY those empty listings (small candidate set = sharper reads), then optimally
+    # solve THAT sub-board too, with a low bar so genuine matches get recovered and only
+    # truly-never-shot items stay empty. Recovered matches are flagged "verify".
+    if not args.no_ai:
+        matched_groups = {g for g, _, _ in assignment.values()}
+        leftover_groups = [gi for gi in range(len(segments)) if gi not in matched_groups]
+        empty_listings = [i for i in all_products if i not in assignment]
+        if leftover_groups and empty_listings:
+            log.info(f"🩹  pass B: {len(leftover_groups)} homeless groups vs {len(empty_listings)} empty listings")
+            cand2 = build_candidate_text(products, empty_listings)
+            scored2 = {gi: match_group(client, ordered_group_paths(out_dir, segments[gi]), cand2)
+                       for gi in leftover_groups}
+            recovered = solve_board(scored2, leftover_groups, empty_listings, min_score=RECOVER_BAR)
+            for p, (g, conf, _is_best) in recovered.items():
+                assignment[p] = (g, conf, False)   # recovered → always flag for a quick check
+                log.info(f"  ↳ {products[p]['Title']!r}: recovered (conf {conf:.2f})")
 
     notes = []
     product_paths, product_conf = {}, {}
-    for pidx, gidx in assignment.items():
+    # "verify" = placed, but on an alternate/low-confidence guess → surfaced for a quick
+    # eyeball in the review card (yellow) instead of being dumped into the leftover folder.
+    fallback_products = set()   # kept name for review HTML compatibility
+    for pidx, (gidx, conf, is_best) in assignment.items():
         product_paths[pidx] = ordered_group_paths(out_dir, segments[gidx])
-        product_conf[pidx] = scored[gidx]['confidence']
+        product_conf[pidx] = conf
+        if (not is_best) or conf < VERIFY_CONF:
+            fallback_products.add(pidx)
 
-    # ── Fallback round 2: re-match LEFTOVER groups against only the empty listings ──
-    # (the "unknown" bucket — groups that lost a collision get a second chance on a
-    # much smaller candidate set; confidence-gated so duplicates aren't force-fit.)
     shot_of = {name: st for seg in segments for name, st in (seg.get('shot_types') or {}).items()}
-    fallback_products = set()
-    if not args.no_ai:
-        leftover_groups = [gi for gi in range(len(segments)) if gi not in set(assignment.values())]
-        unmatched = [i for i in range(len(products)) if i not in product_paths]
-        if leftover_groups and unmatched:
-            log.info(f"🩹  round 2: {len(leftover_groups)} leftover groups vs {len(unmatched)} empty listings")
-            cand2 = build_candidate_text(products, unmatched)
-            scored2 = {gi: match_group(client, ordered_group_paths(out_dir, segments[gi]), cand2)
-                       for gi in leftover_groups}
-            for gi in sorted(leftover_groups, key=lambda g: scored2[g]['confidence'], reverse=True):
-                r = scored2[gi]
-                if r['confidence'] < MIN_CONFIDENCE:
-                    continue
-                for cand in [r['best']] + r['alternates']:
-                    if cand is None:
-                        continue
-                    cand = int(cand)
-                    if cand in unmatched and cand not in product_paths:
-                        product_paths[cand] = ordered_group_paths(out_dir, segments[gi])
-                        product_conf[cand] = r['confidence']
-                        fallback_products.add(cand)
-                        log.info(f"  ↳ {products[cand]['Title']!r}: recovered (conf {r['confidence']:.2f})")
-                        break
+    matched_groups = {gidx for gidx, _, _ in assignment.values()}
+    n_verify = len(fallback_products)
+    log.info(f"   {len(assignment) - n_verify} high-trust · {n_verify} flagged to verify · "
+             f"{len(segments) - len(matched_groups)} groups with no home")
 
     token = None
     uploaded_cache = {}
@@ -280,9 +334,9 @@ def main():
             notes.append({'severity': 'high', 'listing': title, 'issue': 'no photos matched — placeholder inserted'})
             continue
         if pidx in fallback_products:
-            notes.append({'severity': 'medium', 'listing': title, 'issue': 'photos recovered via fallback pool — verify'})
-        elif product_conf.get(pidx, 1) < 0.7:
-            notes.append({'severity': 'medium', 'listing': title, 'issue': f"low match confidence {product_conf[pidx]:.2f} — verify"})
+            c = product_conf.get(pidx, 0)
+            notes.append({'severity': 'medium', 'listing': title,
+                          'issue': f'placed on best-available guess (conf {c:.2f}) — verify photos'})
 
         for pos, p in enumerate(paths, 1):
             if args.no_upload:

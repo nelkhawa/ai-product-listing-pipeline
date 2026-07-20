@@ -40,7 +40,27 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s  %(levelname)-7s  %(
 log = logging.getLogger('enrich')
 
 TEXT_MODEL = 'claude-sonnet-4-6'
-MIN_PRICE  = 30   # never price any item below this (CAD)
+MIN_PRICE  = 30   # absolute safety floor (CAD)
+
+# Per-category price floors (CAD). The model optimizes UPWARD from these using comps,
+# brand, material and appeal — it just may never go below. Edit these to taste.
+CATEGORY_FLOORS = {
+    'Tops': 38, 'Skirts': 37, 'Bottoms': 40, 'Dresses': 50,
+    'Jackets': 50, 'Outerwear': 50, 'Bags': 45, 'Accessories': 32,
+    'Belts': 40, 'Shoes': 42,
+}
+DEFAULT_FLOOR = 38
+
+def price_floor(item: dict) -> int:
+    """Category-aware hard price floor, with jeans and wool/leather-jacket bumps."""
+    t = (item.get('type') or '').strip()
+    text = ((item.get('raw_input') or '') + ' ' + (item.get('body_plain') or '')).lower()
+    floor = CATEGORY_FLOORS.get(t, DEFAULT_FLOOR)
+    if t == 'Bottoms' and ('jean' in text or 'denim' in text):
+        floor = max(floor, 45)                                    # most jeans ~$45
+    if t in ('Jackets', 'Outerwear') and ('wool' in text or ('leather' in text and 'faux' not in text)):
+        floor = max(floor, 90)                                    # wool / genuine-leather jackets $90+
+    return max(floor, MIN_PRICE)
 
 # Static Shopify-template defaults (from your bulk-import template sheet).
 STATIC_DEFAULTS = {
@@ -211,11 +231,14 @@ TITLE rules (this is what buyers and AI shopping tools read first):
 - Strictly factual — NO fluff adjectives (stunning, elegant, chic, gorgeous, etc.).
 
 PRICE rules (CAD, whole dollars):
-- NEVER price below $30. $30 is the hard floor for every item.
-- Anchor to the comparables' median. Price to SELL — competitive, not greedy.
+- A per-item CATEGORY BASELINE is given in the prompt — treat it as a HARD FLOOR. NEVER price below it.
+- Optimize UPWARD from the baseline. These are curated vintage pieces; do not undercut. Lean toward the
+  HIGHER end of what comparable FULL-PRICE items sold for, not the cheapest.
+- Rough target ranges: tops ~$38+, bottoms ~$40–45 (jeans ~$45), dresses ~$50–60, light jackets ~$50–60,
+  wool/leather jackets ~$90–150, designer/premium brands higher.
 - Premium (+) for recognizable designer brands, silk/leather/linen, strong Y2K/90s appeal, mint condition.
-- Discount (–) for stated flaws or unidentified brand with plain styling.
-- If comparables are missing/thin, price from general vintage-resale sense and flag it in notes (severity "medium").
+- Comparables inform where you land ABOVE the baseline — they never pull you below it.
+- Discount only slightly for stated flaws, and never below the baseline.
 
 SEO_DESCRIPTION rules:
 - ≤160 characters. One natural keyword phrase. Appealing and customer-facing, not keyword soup. No brand if "Unidentified".
@@ -223,8 +246,9 @@ SEO_DESCRIPTION rules:
 NOTES: flag anything the seller should verify — price well outside the comparable range, thin data, possible mispricing, etc."""
 
 
-def generate_fields(client, item: dict, comp_text: str) -> dict:
-    user = (f"Category (Type): {item.get('type','')}\n\n"
+def generate_fields(client, item: dict, comp_text: str, floor: int) -> dict:
+    user = (f"Category (Type): {item.get('type','')}\n"
+            f"Category price baseline (HARD FLOOR — never price below this): ${floor} CAD\n\n"
             f"Raw notes:\n{item.get('raw_input','')}\n\n"
             f"Finished description:\n{item.get('body_plain','')}\n\n"
             f"Comparable past {item.get('type','')} listings:\n{comp_text}")
@@ -292,15 +316,19 @@ def main():
         item['body_plain'] = re.sub(r'<br>\s*', '\n', normalize_body(item.get('body_html', '')))
         t = (item.get('type') or '').strip()
         comp_text, med = comp_cache.get(t, ("(comparables skipped)", None))
+        floor = price_floor(item)
 
-        d = generate_fields(client, item, comp_text)
+        d = generate_fields(client, item, comp_text, floor)
         title = (d.get('title') or '').strip() or (item.get('raw_input', '')[:60])
         try:
             price = int(round(float(d.get('price'))))
         except (TypeError, ValueError):
-            price = int(round(med)) if med else 0
-            notes.append({'severity': 'high', 'item': title, 'msg': 'no price returned — fell back to median/0'})
-        price = max(price, MIN_PRICE)   # enforce the $30 floor
+            price = floor
+            notes.append({'severity': 'high', 'item': title, 'msg': 'no price returned — set to category floor'})
+        if price < floor:
+            notes.append({'severity': 'info', 'item': title,
+                          'msg': f'model priced ${price} — raised to category floor ${floor}'})
+        price = max(price, floor)   # enforce the category floor
         seo = (d.get('seo_description') or '').strip()[:160]
 
         for n in (d.get('notes') or []):
